@@ -21,7 +21,7 @@ window.GTA_PRANK_CONFIG = {
   // If the file doesn't exist yet, the site automatically plays a stylized
   // Vice City driving fallback so you can test the entire prank immediately.
   video: {
-    source: "media/gta6.mp4",
+    source: "https://youtu.be/T1Xqdjv1NMk",
     startTime: 0, // Start offset in seconds (e.g., 15 to skip an intro)
     volume: 0.85,
   },

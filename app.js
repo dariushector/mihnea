@@ -274,6 +274,12 @@
     if (params.get("video")) {
       state.overrideSource = params.get("video");
     }
+
+    // Preload YouTube IFrame API immediately so Launch has zero script-fetch lag
+    const initialSource = (state.overrideSource || CFG.video?.source || "").trim();
+    if (extractYouTubeId(initialSource)) {
+      ensureYouTubeApi();
+    }
   }
 
   function escapeHtml(str) {
@@ -344,7 +350,7 @@
     });
   }
 
-  async function initMediaPlayback() {
+  async function initMediaPlayback(preloadMuted = false) {
     stopActiveMedia();
 
     const rawSource = (state.overrideSource || CFG.video?.source || "").trim();
@@ -352,12 +358,12 @@
     const ytId = extractYouTubeId(rawSource);
 
     if (ytId) {
-      await startYouTubePlayer(ytId, startSec);
+      await startYouTubePlayer(ytId, startSec, preloadMuted);
       return;
     }
 
     if (rawSource) {
-      const ok = await tryStartHtmlVideo(rawSource, startSec);
+      const ok = await tryStartHtmlVideo(rawSource, startSec, preloadMuted);
       if (ok) return;
     }
 
@@ -367,7 +373,7 @@
     window.ViceFallbackCanvas.start(els.fallbackCanvas);
   }
 
-  async function tryStartHtmlVideo(sourceUrl, startSec) {
+  async function tryStartHtmlVideo(sourceUrl, startSec, preloadMuted = false) {
     const isHls = /\.m3u8(\?|$)/i.test(sourceUrl);
     const video = els.video;
 
@@ -379,7 +385,7 @@
       }
 
       video.classList.remove("hidden");
-      video.muted = AudioFX.isMuted();
+      video.muted = preloadMuted || AudioFX.isMuted();
       video.volume = CFG.video?.volume ?? 0.85;
 
       if (isHls && !video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -425,18 +431,29 @@
     }
   }
 
-  async function startYouTubePlayer(videoId, startSec) {
+  let ytApiReadyPromise = null;
+  function ensureYouTubeApi() {
+    if (window.YT && window.YT.Player) return Promise.resolve(true);
+    if (!ytApiReadyPromise) {
+      ytApiReadyPromise = new Promise((resolve) => {
+        const prev = window.onYouTubeIframeAPIReady;
+        window.onYouTubeIframeAPIReady = () => {
+          if (typeof prev === "function") prev();
+          resolve(true);
+        };
+        loadScriptOnce("https://www.youtube.com/iframe_api").catch(() => resolve(false));
+        setTimeout(() => resolve(!!(window.YT && window.YT.Player)), 7000);
+      });
+    }
+    return ytApiReadyPromise;
+  }
+
+  async function startYouTubePlayer(videoId, startSec, preloadMuted = false) {
     els.ytWrap.classList.remove("hidden");
     state.activeMediaMode = "youtube";
 
-    if (!window.YT || !window.YT.Player) {
-      await new Promise((resolve) => {
-        window.onYouTubeIframeAPIReady = resolve;
-        loadScriptOnce("https://www.youtube.com/iframe_api").catch(resolve);
-      });
-    }
-
-    if (!window.YT || !window.YT.Player) {
+    const ok = await ensureYouTubeApi();
+    if (!ok || !window.YT || !window.YT.Player) {
       els.ytWrap.classList.add("hidden");
       state.activeMediaMode = "fallback";
       els.fallbackCanvas.classList.remove("hidden");
@@ -444,32 +461,91 @@
       return;
     }
 
+    const playerVars = {
+      autoplay: 1,
+      mute: 1, // Start muted so browser ALWAYS permits instant autoplay behind the loading screen
+      controls: 0,
+      disablekb: 1,
+      fs: 0,
+      iv_load_policy: 3,
+      modestbranding: 1,
+      rel: 0,
+      playsinline: 1,
+      loop: 1,
+      playlist: videoId,
+      start: Math.floor(startSec),
+    };
+    if (/^https?:$/.test(window.location.protocol)) {
+      playerVars.origin = window.location.origin;
+    }
+
     state.ytPlayer = new window.YT.Player("youtube-player", {
       videoId,
-      playerVars: {
-        autoplay: 1,
-        controls: 0,
-        disablekb: 1,
-        fs: 0,
-        iv_load_policy: 3,
-        modestbranding: 1,
-        rel: 0,
-        playsinline: 1,
-        loop: 1,
-        playlist: videoId,
-        start: Math.floor(startSec),
-      },
+      playerVars,
       events: {
         onReady: (ev) => {
-          if (AudioFX.isMuted()) ev.target.mute();
-          else {
-            ev.target.unMute();
-            ev.target.setVolume(Math.round((CFG.video?.volume ?? 0.85) * 100));
+          try {
+            const iframe = ev.target.getIframe && ev.target.getIframe();
+            if (iframe) {
+              iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
+              iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
+            }
+            if (preloadMuted || AudioFX.isMuted()) {
+              ev.target.mute();
+            } else {
+              ev.target.unMute();
+              ev.target.setVolume(Math.round((CFG.video?.volume ?? 0.85) * 100));
+            }
+            ev.target.playVideo();
+          } catch (_) {}
+        },
+        onStateChange: (ev) => {
+          // Seamless loop fallback in case YouTube playlist loop stalls
+          if (window.YT && ev.data === window.YT.PlayerState.ENDED) {
+            try {
+              ev.target.seekTo(Math.floor(startSec), true);
+              ev.target.playVideo();
+            } catch (_) {}
           }
-          ev.target.playVideo();
+        },
+        onError: (ev) => {
+          console.warn("YouTube embed playback error code:", ev?.data);
+          // Graceful fallback so Mihnea never sees a YouTube error logo
+          if (state.ytPlayer && state.ytPlayer.destroy) {
+            try { state.ytPlayer.destroy(); } catch (_) {}
+            state.ytPlayer = null;
+            els.ytWrap.innerHTML = '<div id="youtube-player"></div>';
+          }
+          els.ytWrap.classList.add("hidden");
+          state.activeMediaMode = "fallback";
+          els.fallbackCanvas.classList.remove("hidden");
+          window.ViceFallbackCanvas.start(els.fallbackCanvas);
         },
       },
     });
+  }
+
+  function ensureMediaAudioAndPlaying() {
+    const vol = CFG.video?.volume ?? 0.85;
+    if (state.activeMediaMode === "video") {
+      els.video.muted = AudioFX.isMuted();
+      els.video.volume = vol;
+      if (els.video.paused && !state.paused) {
+        els.video.play().catch(() => {});
+      }
+    } else if (state.activeMediaMode === "youtube" && state.ytPlayer) {
+      try {
+        if (AudioFX.isMuted()) {
+          state.ytPlayer.mute();
+        } else {
+          state.ytPlayer.unMute();
+          state.ytPlayer.setVolume(Math.round(vol * 100));
+        }
+        if (!state.paused) {
+          state.ytPlayer.playVideo();
+        }
+      } catch (_) {}
+    }
   }
 
   function setMediaPlaybackRate(rate) {
@@ -528,7 +604,12 @@
       document.documentElement.requestFullscreen().catch(() => {});
     }
 
+    resetGameSessionState();
     switchScreen("loading");
+    // Pre-warm the gameplay video muted behind the opaque loading screen so
+    // YouTube finishes buffering & clears its title overlay before Mihnea sees it.
+    screens.game.classList.add("is-preloading");
+    initMediaPlayback(true);
     AudioFX.startLoadingMusic();
 
     const totalMs = Math.max(4000, (CFG.timing?.loadingDurationSec || 11.5) * 1000);
@@ -595,10 +676,14 @@
   // =========================================================================
   async function enterLiveGame() {
     AudioFX.stopLoadingMusic();
-    resetGameSessionState();
+    screens.game.classList.remove("is-preloading");
     switchScreen("game");
 
-    await initMediaPlayback();
+    if (state.activeMediaMode === "none") {
+      await initMediaPlayback(false);
+    } else {
+      ensureMediaAudioAndPlaying();
+    }
 
     state.playing = true;
     state.playStartMs = performance.now();
@@ -1280,6 +1365,7 @@
   els.inputShield.addEventListener("click", () => {
     if (!state.playing || state.paused || state.revealed) return;
     AudioFX.ensureContext();
+    ensureMediaAudioAndPlaying();
     const promptWasVisible = !els.pointerPrompt.classList.contains("is-hidden");
     els.pointerPrompt.classList.add("is-hidden");
 
@@ -1357,6 +1443,7 @@
     }
 
     if (!ev.repeat) {
+      ensureMediaAudioAndPlaying();
       state.keysPressedCount++;
       state.keysDown.add(ev.code);
 
@@ -1409,6 +1496,7 @@
       e.preventDefault();
       e.stopPropagation();
       AudioFX.ensureContext();
+      ensureMediaAudioAndPlaying();
       els.pointerPrompt.classList.add("is-hidden");
       if (key) {
         state.keysDown.add(key);

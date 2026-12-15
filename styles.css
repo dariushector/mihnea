@@ -94,16 +94,29 @@ button {
 .screen {
   position: absolute;
   inset: 0;
+  z-index: 1;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
   transition: opacity 0.55s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.55s ease;
 }
 
+.screen.is-preloading {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: none;
+  z-index: 1;
+}
+
 .screen.is-active {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
+  z-index: 5;
+}
+
+.screen-loading.is-active {
+  z-index: 10;
 }
 
 /* Subtle photographic grain for surface texture */
@@ -885,9 +898,15 @@ button {
   background: #000;
 }
 
-/* Crop edges slightly on YouTube embeds so YouTube title/chrome stay completely off-screen */
+/* True 16:9 cover-crop on YouTube embeds so letterbox bars and YouTube title/chrome stay completely off-screen */
 .youtube-crop {
-  transform: scale(1.16);
+  position: absolute;
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  width: max(100%, 177.78vh);
+  height: max(100%, 56.25vw);
+  transform: translate(-50%, -50%) scale(1.16);
   pointer-events: none;
 }
 
